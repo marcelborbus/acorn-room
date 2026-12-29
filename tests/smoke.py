@@ -63,7 +63,7 @@ def wait_for(check, seconds=30):
             result = check()
             if result:
                 return result
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
             pass
         time.sleep(0.25)
     raise RuntimeError("Timed out waiting for test condition")
