@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Acorn Room</title>
+  <link rel="stylesheet" href="/room.css">
+  <script src="/room.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Acorn Room</h1>
+      <button id="leave" type="button" hidden>Leave room</button>
+    </header>
+    <p id="status" role="status">Connecting…</p>
+    <section id="chat" aria-label="Shared room" hidden>
+      <ol id="messages" aria-label="Messages" tabindex="0"></ol>
+      <form id="send">
+        <label for="text">Message</label>
+        <textarea id="text" rows="3" required maxlength="6000"></textarea>
+        <div class="controls">
+          <label for="bot">Address <select id="bot"><option value="">People in the room</option></select></label>
+          <button type="submit">Send message</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

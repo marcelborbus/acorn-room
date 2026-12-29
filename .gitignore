@@ -1,0 +1,6 @@
+/acorn-room
+/dist/
+/room.json
+/connector*.json
+/__pycache__/
+/tests/__pycache__/
