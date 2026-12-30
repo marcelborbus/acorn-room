@@ -28,7 +28,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: acorn-room init | serve | connect (add -h for options)")
+		return errors.New("usage: acorn-room init | serve | connect | bridge | native (add -h for options)")
 	}
 	switch args[0] {
 	case "init":
@@ -37,8 +37,12 @@ func run(ctx context.Context, args []string) error {
 		return serve(ctx, args[1:])
 	case "connect":
 		return connect(ctx, args[1:])
+	case "bridge":
+		return bridge(ctx, args[1:])
+	case "native":
+		return nativeUpdate(ctx, args[1:])
 	default:
-		return errors.New("usage: acorn-room init | serve | connect (add -h for options)")
+		return errors.New("usage: acorn-room init | serve | connect | bridge | native (add -h for options)")
 	}
 }
 
@@ -47,7 +51,7 @@ func initialize(args []string) error {
 	statePath := flags.String("state", "room.json", "room state file")
 	address := flags.String("url", "http://127.0.0.1:8780", "URL participants will open")
 	people := flags.String("people", "Alice,Bob", "comma-separated participant names")
-	bots := flags.String("bots", "cedar,maple", "comma-separated room bot handles")
+	bots := flags.String("bots", "cedar,maple", "comma-separated legacy room bot handles; empty for a native-only room")
 	if err := flags.Parse(args); err != nil {
 		return flagResult(err)
 	}
@@ -59,9 +63,12 @@ func initialize(args []string) error {
 	if err != nil {
 		return err
 	}
-	handles, err := namesList(*bots, 2, 10, handlePattern.MatchString)
-	if err != nil {
-		return err
+	var handles []string
+	if strings.TrimSpace(*bots) != "" {
+		handles, err = namesList(*bots, 2, 10, handlePattern.MatchString)
+		if err != nil {
+			return err
+		}
 	}
 	state := roomState{People: map[string]string{}, Bots: map[string]string{}}
 	var instructions []string

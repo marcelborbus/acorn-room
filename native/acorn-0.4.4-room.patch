@@ -1,0 +1,493 @@
+diff --git a/docs/PROTOCOL.md b/docs/PROTOCOL.md
+index e340193..d8b416c 100644
+--- a/docs/PROTOCOL.md
++++ b/docs/PROTOCOL.md
+@@ -192,6 +192,18 @@ Members answer **one after the other**; each turn starts when the one before has
+ 
+ **Sessions.** Each member runs a separate brain session for each group (stored per bot, harness and group), so the group and the bot's own thread do not mix. The session's system prompt is the bot's own plus a section that names the group, lists the members (handle, name, role, lead, you) and explains the rules above. Each group turn starts with `[<time>. Group chat "<name>".]`, then "New in the group:" and the messages of the user and the other members since the bot's own last message there (the last 30 and at most ~8k tokens; for a new session, the last 30 whatever the bot wrote), one per line as `#<seq> <Author>: <text>` (a user reply also names the quoted message), then a bracketed line why it is the bot's turn. Mentions of files, routines, skills and connections, `$skills`, attachments and the user's reactions to the bot's messages reach it as in its own thread. The bot's tools act in the group: approval cards, `ask_user` questions, `react`, `search_history` and `read_history` use the group's thread (the token of the session names the group; a bot that is not a member gets nothing from it). Items of a group's thread have the bot as `author` (`type: "bot"`, its id and name). `turn.started`/`turn.completed` of a group turn carry the group's `threadId`, the member's `botId` and `trigger: "group"`.
+ 
++### Acorn Room groups
++
++| Method | Path | Access and result |
++|---|---|---|
++| GET | `/api/acorn-room` | Public capability probe. Returns `{version: 1}`. |
++| POST | `/api/acorn-room` | Full-access device. Accepts `{id, name, deviceId}` and returns the native group. An existing room ID selects the same group. The designated device must have Chat-only rights. |
++| PUT | `/api/acorn-room/{id}/roster` | Designated device only. Accepts `[{alias, handle, name, local}]` and returns `{threadId, members}`, where `members` maps room aliases to local Acorn bot IDs. Remote members appear as placeholders. |
++| POST | `/api/acorn-room/{id}/messages` | Designated device only. Accepts `{id, author, botId?, text}` and returns 204. Repeating an ID has no effect. |
++| POST | `/api/acorn-room/{id}/activation` | Designated device only. `{active: false}` archives the room group and its mirror bots without a purge schedule. `{active: true}` reactivates them. Returns 204. |
++
++Text typed in a bridged group is saved as a completed user message and polled by the connector. The normal group runner is bypassed. Imported messages do not start a local turn.
++
+ ## Background tasks
+ 
+ A bot starts jobs that run beside its chat (`task_start`), and `POST /api/tasks` starts one for the user (the apps no longer offer it: the bot decides). Each task has its own thread and agent session and runs as a bot with that bot's rights, secrets and approvals. All tasks of one `task_start` call are a *batch*; the chat shows it as one card.
+diff --git a/server/internal/api/contract_test.go b/server/internal/api/contract_test.go
+index 55edfd5..22d8f75 100644
+--- a/server/internal/api/contract_test.go
++++ b/server/internal/api/contract_test.go
+@@ -67,6 +67,7 @@ const contractDir = "../../../apple/AcornKit/Tests/Contract"
+ 
+ // noSample are GET routes without a sample, and why.
+ var noSample = map[string]string{
++	"GET /api/acorn-room":                           "Room capability version, covered by the two-server native room integration test.",
+ 	"GET /api/ws":                                   "the WebSocket: see events.json",
+ 	"GET /api/files/content":                        "the bytes of a file",
+ 	"GET /api/files/zip":                            "the bytes of a file",
+diff --git a/server/internal/api/rights.go b/server/internal/api/rights.go
+index 630035f..b2e72ed 100644
+--- a/server/internal/api/rights.go
++++ b/server/internal/api/rights.go
+@@ -30,6 +30,7 @@ var routeRights = map[domain.Rights][]string{
+ 
+ 		"GET /api/bots", "GET /api/bots/{id}", "GET /api/bots/{id}/commands", "GET /api/brains",
+ 		"GET /api/groups", "GET /api/groups/{id}",
++		"PUT /api/acorn-room/{id}/roster", "POST /api/acorn-room/{id}/messages", "POST /api/acorn-room/{id}/activation",
+ 		"GET /api/chat-list", "PATCH /api/chat-list/chats/{id}", "PUT /api/chat-list/pins",
+ 		"POST /api/chat-list/sections", "PATCH /api/chat-list/sections/{id}", "DELETE /api/chat-list/sections/{id}",
+ 
+@@ -77,7 +78,7 @@ var routeRights = map[domain.Rights][]string{
+ 		"POST /api/bots", "PATCH /api/bots/{id}", "DELETE /api/bots/{id}", "POST /api/bots/{id}/brain", "POST /api/bots/{id}/brain/preview",
+ 		"POST /api/bots/{id}/duplicate", "GET /api/bot-templates", "GET /api/bot-limits", "PUT /api/bot-limits", "GET /api/bots/{id}/internet",
+ 		"GET /api/bots/{id}/instructions/history", "POST /api/bots/{id}/instructions/restore",
+-		"POST /api/groups", "PATCH /api/groups/{id}", "DELETE /api/groups/{id}",
++		"POST /api/groups", "POST /api/acorn-room", "PATCH /api/groups/{id}", "DELETE /api/groups/{id}",
+ 		"DELETE /api/tasks/{id}", "PUT /api/turn-settings",
+ 		"GET /api/deleted", "POST /api/deleted/{kind}/{id}/restore", "DELETE /api/deleted/{kind}/{id}",
+ 		"GET /api/agents", "POST /api/agents/{id}/install", "POST /api/agents/{id}/update", "POST /api/agents/check-updates",
+diff --git a/server/internal/api/room_bridge.go b/server/internal/api/room_bridge.go
+new file mode 100644
+index 0000000..50446fc
+--- /dev/null
++++ b/server/internal/api/room_bridge.go
+@@ -0,0 +1,273 @@
++package api
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"regexp"
++	"slices"
++	"strings"
++	"sync"
++	"unicode/utf8"
++
++	"acorn/internal/bots"
++	"acorn/internal/domain"
++	"acorn/internal/events"
++	"acorn/internal/httpx"
++	"acorn/internal/runtime"
++	"acorn/internal/store"
++)
++
++var (
++	roomBridgeID    = regexp.MustCompile(`^[a-f0-9]{32}$`)
++	roomBridgeAlias = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
++	roomBridgeMu    sync.Mutex
++)
++
++type roomBridgeBot struct {
++	Alias  string `json:"alias"`
++	Handle string `json:"handle"`
++	Name   string `json:"name"`
++	Local  bool   `json:"local"`
++}
++
++func (s *Server) roomBridgeRoutes() {
++	s.public("GET /api/acorn-room", func(w http.ResponseWriter, _ *http.Request) error {
++		httpx.Write(w, 200, map[string]int{"version": 1})
++		return nil
++	})
++	s.device("POST /api/acorn-room", s.provisionRoomBridge)
++	s.device("PUT /api/acorn-room/{id}/roster", s.setRoomBridgeRoster)
++	s.device("POST /api/acorn-room/{id}/messages", s.ingestRoomBridgeMessage)
++	s.device("POST /api/acorn-room/{id}/activation", s.setRoomBridgeActivation)
++}
++
++func roomBridgeSetting(id string) string { return "acorn-room:device:" + id }
++
++func (s *Server) provisionRoomBridge(w http.ResponseWriter, r *http.Request) error {
++	var input struct{ ID, Name, DeviceID string }
++	if err := decode(r, &input); err != nil {
++		return err
++	}
++	if !roomBridgeID.MatchString(input.ID) || strings.TrimSpace(input.Name) == "" || utf8.RuneCountInString(input.Name) > 80 {
++		return invalidErr("invalid room ID or group name")
++	}
++	ctx := r.Context()
++	device, err := s.Store.Device(ctx, input.DeviceID)
++	if err != nil {
++		return toNotFound(err, "device")
++	}
++	if device.Rights != domain.RightsChat {
++		return invalidErr("the room connector needs a chat-only device")
++	}
++	roomBridgeMu.Lock()
++	defer roomBridgeMu.Unlock()
++	id := domain.RoomGroupID(input.ID)
++	g, err := s.Store.Group(ctx, id)
++	if errors.Is(err, store.ErrNotFound) {
++		now := domain.Now()
++		g = domain.Group{ID: id, Name: input.Name, ThreadID: domain.NewID(), MemberIDs: []string{},
++			MaxAnswers: 1, CreatedAt: now, UpdatedAt: now}
++		err = s.Store.CreateGroup(ctx, g)
++	}
++	if err != nil {
++		return err
++	}
++	if err := s.Store.SetSetting(ctx, roomBridgeSetting(id), device.ID); err != nil {
++		return err
++	}
++	g, err = s.Groups.Get(ctx, id)
++	if err != nil {
++		return err
++	}
++	s.Bus.Publish(events.TypeGroupUpdated, g)
++	httpx.Write(w, 200, g)
++	return nil
++}
++
++func (s *Server) authorizeRoomBridge(r *http.Request) (string, error) {
++	id := r.PathValue("id")
++	if !domain.IsRoomGroup(id) {
++		return "", invalidErr("invalid room group")
++	}
++	device, err := s.Store.Setting(r.Context(), roomBridgeSetting(id))
++	if err != nil {
++		return "", err
++	}
++	if device == "" || device != deviceID(r) {
++		return "", httpx.Err(403, "room_device", "This device is not paired to the room group.", "")
++	}
++	return id, nil
++}
++
++func (s *Server) roomBridgeGroup(r *http.Request) (domain.Group, error) {
++	id, err := s.authorizeRoomBridge(r)
++	if err != nil {
++		return domain.Group{}, err
++	}
++	group, err := s.Store.Group(r.Context(), id)
++	return group, toNotFound(err, "group")
++}
++
++func (s *Server) setRoomBridgeActivation(w http.ResponseWriter, r *http.Request) error {
++	var input struct{ Active *bool }
++	if err := decode(r, &input); err != nil {
++		return err
++	}
++	if input.Active == nil {
++		return invalidErr("active is required")
++	}
++	roomBridgeMu.Lock()
++	defer roomBridgeMu.Unlock()
++	id, err := s.authorizeRoomBridge(r)
++	if err != nil {
++		return err
++	}
++	ctx := r.Context()
++	group, peers, err := s.Store.SetRoomGroupActive(ctx, id, *input.Active)
++	if err != nil {
++		return toNotFound(err, "group")
++	}
++	if *input.Active {
++		s.Bus.Publish(events.TypeGroupUpdated, group)
++		for _, peer := range peers {
++			if bot, err := s.Bots.Get(ctx, peer); err == nil {
++				s.Bus.Publish(events.TypeBotUpdated, bot)
++			}
++		}
++	} else {
++		s.Bus.Publish(events.TypeGroupDeleted, map[string]string{"id": group.ID})
++		for _, peer := range peers {
++			s.Bus.Publish(events.TypeBotDeleted, map[string]string{"id": peer})
++		}
++	}
++	w.WriteHeader(204)
++	return nil
++}
++
++func (s *Server) roomPeer(ctx context.Context, groupID string, remote roomBridgeBot) (domain.Bot, error) {
++	id := domain.RoomPeerID(groupID, remote.Alias)
++	bot, err := s.Store.Bot(ctx, id)
++	if !errors.Is(err, store.ErrNotFound) {
++		return bot, err
++	}
++	handle := remote.Alias
++	for suffix := 2; ; suffix++ {
++		_, err := s.Store.Bot(ctx, handle)
++		if errors.Is(err, store.ErrNotFound) {
++			break
++		}
++		if err != nil {
++			return domain.Bot{}, err
++		}
++		tail := fmt.Sprintf("-%d", suffix)
++		handle = remote.Alias[:min(32-len(tail), len(remote.Alias))] + tail
++	}
++	now := domain.Now()
++	bot = domain.Bot{ID: id, ThreadID: domain.NewID(), Handle: handle, Name: remote.Name,
++		Role: "Shared Acorn Room bot · @" + remote.Handle, Brain: domain.Brain{Kind: runtime.BrainACP, AgentID: "acorn-room-peer"},
++		Avatar: bots.RandomAvatar(), ApprovalPreset: domain.PresetCareful, ConnectionIDs: []string{},
++		SecretIDs: []string{}, CreatedAt: now, UpdatedAt: now}
++	if err := s.Store.CreateBot(ctx, bot); err != nil {
++		return domain.Bot{}, err
++	}
++	bot, err = s.Bots.Get(ctx, bot.ID)
++	if err == nil {
++		s.Bus.Publish(events.TypeBotUpdated, bot)
++	}
++	return bot, err
++}
++
++func (s *Server) setRoomBridgeRoster(w http.ResponseWriter, r *http.Request) error {
++	var roster []roomBridgeBot
++	if err := decode(r, &roster); err != nil {
++		return err
++	}
++	if len(roster) > domain.GroupMaxMembers {
++		return invalidErr("the room group has too many bots")
++	}
++	roomBridgeMu.Lock()
++	defer roomBridgeMu.Unlock()
++	g, err := s.roomBridgeGroup(r)
++	if err != nil {
++		return err
++	}
++	ctx := r.Context()
++	members := make([]string, 0, len(roster))
++	aliases := make(map[string]string, len(roster))
++	for _, entry := range roster {
++		if !roomBridgeAlias.MatchString(entry.Alias) || len(entry.Handle) > 32 ||
++			strings.TrimSpace(entry.Name) == "" || utf8.RuneCountInString(entry.Name) > 80 {
++			return invalidErr("invalid room roster entry")
++		}
++		if _, exists := aliases[entry.Alias]; exists {
++			return invalidErr("duplicate room roster alias")
++		}
++		var b domain.Bot
++		if entry.Local {
++			b, err = s.Store.Bot(ctx, entry.Handle)
++			if err == nil && (b.Handle != entry.Handle || domain.IsRoomPeer(b.ID)) {
++				return invalidErr("invalid local room bot")
++			}
++		} else {
++			b, err = s.roomPeer(ctx, g.ID, entry)
++		}
++		if err != nil {
++			return err
++		}
++		if slices.Contains(members, b.ID) {
++			return invalidErr("duplicate local room member")
++		}
++		members = append(members, b.ID)
++		aliases[entry.Alias] = b.ID
++	}
++	if !slices.Equal(g.MemberIDs, members) {
++		g.MemberIDs, g.UpdatedAt = members, domain.Now()
++		if err := s.Store.UpdateGroup(ctx, g); err != nil {
++			return err
++		}
++		s.Bus.Publish(events.TypeGroupUpdated, g)
++	}
++	httpx.Write(w, 200, map[string]any{"threadId": g.ThreadID, "members": aliases})
++	return nil
++}
++
++func (s *Server) ingestRoomBridgeMessage(w http.ResponseWriter, r *http.Request) error {
++	var input struct{ ID, Author, BotID, Text string }
++	if err := decode(r, &input); err != nil {
++		return err
++	}
++	if input.ID == "" || len(input.ID) > 80 || strings.TrimSpace(input.Text) == "" || len(input.Text) > 6400 ||
++		strings.TrimSpace(input.Author) == "" || utf8.RuneCountInString(input.Author) > 80 {
++		return invalidErr("invalid shared room message")
++	}
++	roomBridgeMu.Lock()
++	defer roomBridgeMu.Unlock()
++	g, err := s.roomBridgeGroup(r)
++	if err != nil {
++		return err
++	}
++	if input.BotID != "" && !slices.Contains(g.MemberIDs, input.BotID) {
++		return invalidErr("the author is not in this room group")
++	}
++	ctx := r.Context()
++	id := g.ID + ":" + input.ID
++	if _, err := s.Store.Item(ctx, id); err == nil {
++		w.WriteHeader(204)
++		return nil
++	} else if !errors.Is(err, store.ErrNotFound) {
++		return err
++	}
++	if input.BotID == "" {
++		input.Text = input.Author + ": " + input.Text
++	}
++	item := domain.Item{ID: id, ThreadID: g.ThreadID, Kind: domain.KindAssistantMessage, Status: domain.ItemDone,
++		Author: domain.Author{Type: domain.AuthorBot, ID: domain.StrPtr(input.BotID), Name: &input.Author},
++		Text:   &input.Text, Data: domain.MustJSON(struct{}{})}
++	if err := s.Engine.Writer.Create(ctx, &item); err != nil {
++		return err
++	}
++	w.WriteHeader(204)
++	return nil
++}
+diff --git a/server/internal/api/server.go b/server/internal/api/server.go
+index d4a9887..d25b93b 100644
+--- a/server/internal/api/server.go
++++ b/server/internal/api/server.go
+@@ -294,6 +294,7 @@ func (s *Server) routes() {
+ 	s.deviceRoutes()
+ 	s.botRoutes()
+ 	s.groupRoutes()
++	s.roomBridgeRoutes()
+ 	s.threadRoutes()
+ 	s.fileRoutes()
+ 	s.brainRoutes()
+diff --git a/server/internal/api/thread_kinds.go b/server/internal/api/thread_kinds.go
+index 9fe5f80..321c689 100644
+--- a/server/internal/api/thread_kinds.go
++++ b/server/internal/api/thread_kinds.go
+@@ -59,6 +59,9 @@ func (t botThread) id() string { return t.bot.ThreadID }
+ func (t botThread) title(context.Context) (string, error) { return t.bot.Name, nil }
+ 
+ func (t botThread) send(ctx context.Context, m engine.MessageInput, deliver string) (domain.Item, error) {
++	if domain.IsRoomPeer(t.bot.ID) {
++		return domain.Item{}, invalidErr("use the shared Acorn Room group to address this bot")
++	}
+ 	e := t.s.Engine
+ 	m.Hold = deliver == "steer" || deliver == "now"
+ 	it, err := e.SendUserMessage(ctx, t.bot.ID, m)
+diff --git a/server/internal/domain/room_bridge.go b/server/internal/domain/room_bridge.go
+new file mode 100644
+index 0000000..3249a6f
+--- /dev/null
++++ b/server/internal/domain/room_bridge.go
+@@ -0,0 +1,14 @@
++package domain
++
++import "strings"
++
++const roomGroupPrefix = "acorn-room-"
++const roomPeerPrefix = "acorn-room-peer-"
++
++func IsRoomGroup(id string) bool { return strings.HasPrefix(id, roomGroupPrefix) }
++func IsRoomPeer(id string) bool  { return strings.HasPrefix(id, roomPeerPrefix) }
++
++func RoomGroupID(id string) string            { return roomGroupPrefix + id }
++func RoomPeerID(groupID, alias string) string { return roomPeerPrefix + groupID + "-" + alias }
++
++func IsPeerOfRoom(id, groupID string) bool { return strings.HasPrefix(id, RoomPeerID(groupID, "")) }
+diff --git a/server/internal/engine/groups.go b/server/internal/engine/groups.go
+index 82e99d2..0973a6a 100644
+--- a/server/internal/engine/groups.go
++++ b/server/internal/engine/groups.go
+@@ -68,6 +68,9 @@ func (e *Engine) SendGroupMessage(ctx context.Context, groupID string, m Message
+ 	if err != nil {
+ 		return domain.Item{}, err
+ 	}
++	if domain.IsRoomGroup(g.ID) {
++		return e.sendRoomGroupMessage(ctx, g, m)
++	}
+ 	it, msg, repeat, err := e.newMessage(ctx, g.ThreadID, m)
+ 	if err != nil || repeat {
+ 		return it, err
+diff --git a/server/internal/engine/room_bridge.go b/server/internal/engine/room_bridge.go
+new file mode 100644
+index 0000000..49b4334
+--- /dev/null
++++ b/server/internal/engine/room_bridge.go
+@@ -0,0 +1,35 @@
++package engine
++
++import (
++	"context"
++	"strings"
++
++	"acorn/internal/domain"
++	"acorn/internal/httpx"
++	"acorn/internal/threads"
++)
++
++// The connector delivers the text. A bridged group never starts a local group round.
++func (e *Engine) sendRoomGroupMessage(ctx context.Context, group domain.Group, input MessageInput) (domain.Item, error) {
++	if strings.TrimSpace(input.Text) == "" || len(input.Text) > 6000 ||
++		len(input.Attachments) > 0 || len(input.Quotes) > 0 || input.Voice {
++		return domain.Item{}, httpx.Err(400, "invalid_input", "Shared room messages need 1 to 6000 bytes of plain text.", "")
++	}
++	botMentions := 0
++	for _, mention := range input.Mentions {
++		if mention.Kind == domain.MentionBot {
++			botMentions++
++		}
++	}
++	if botMentions > 1 {
++		return domain.Item{}, httpx.Err(400, "invalid_input", "Address one shared room bot per message.", "")
++	}
++	item := domain.Item{
++		ThreadID: group.ThreadID, Kind: domain.KindUserMessage, Status: domain.ItemDone,
++		Author: threads.UserAuthor(), Text: &input.Text,
++		Data: domain.MustJSON(domain.UserMessageData{Attachments: []domain.AttachmentRef{},
++			ClientID: domain.StrPtr(input.ClientID), Mentions: input.Mentions}),
++	}
++	_, err := e.Writer.CreateOnce(ctx, &item, input.ClientID)
++	return item, err
++}
+diff --git a/server/internal/store/room_bridge.go b/server/internal/store/room_bridge.go
+new file mode 100644
+index 0000000..21cb76e
+--- /dev/null
++++ b/server/internal/store/room_bridge.go
+@@ -0,0 +1,51 @@
++package store
++
++import (
++	"context"
++	"database/sql"
++
++	"acorn/internal/domain"
++)
++
++// SetRoomGroupActive archives extension-owned objects without a purge deadline.
++// The stock server excludes them from its active groups and bot list.
++func (s *Store) SetRoomGroupActive(ctx context.Context, id string, active bool) (group domain.Group, peers []string, result error) {
++	if !domain.IsRoomGroup(id) {
++		return group, nil, ErrNotFound
++	}
++	result = s.tx(ctx, func(tx *sql.Tx) error {
++		var err error
++		group, err = scanGroup(tx.QueryRowContext(ctx, `SELECT `+groupCols+` FROM groups g
++			WHERE g.id = ? AND g.purge_at IS NULL`, id))
++		if err != nil {
++			return err
++		}
++		now := ms(domain.Now())
++		var deleted any = now
++		if active {
++			deleted = nil
++		}
++		if _, err := tx.ExecContext(ctx, `UPDATE groups SET deleted_at = ?, updated_at = ? WHERE id = ?`, deleted, now, id); err != nil {
++			return err
++		}
++		for _, member := range group.MemberIDs {
++			if !domain.IsPeerOfRoom(member, id) {
++				continue
++			}
++			res, err := tx.ExecContext(ctx, `UPDATE bots SET deleted_at = ?, updated_at = ?
++				WHERE id = ? AND purge_at IS NULL AND deleted_at IS NOT ?`, deleted, now, member, deleted)
++			if err != nil {
++				return err
++			}
++			n, err := res.RowsAffected()
++			if err != nil {
++				return err
++			}
++			if n > 0 {
++				peers = append(peers, member)
++			}
++		}
++		return nil
++	})
++	return
++}

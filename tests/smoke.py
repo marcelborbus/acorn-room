@@ -75,10 +75,70 @@ def port():
         return sock.getsockname()[1]
 
 
+def test_native(room_url, keys, servers):
+    def group(server):
+        url, token = server
+        groups = request(url, "/api/groups", token)
+        return next((g for g in groups if g["name"] == "Acorn Room" and len(g["memberIds"]) == 4), None)
+
+    groups = [wait_for(lambda: group(server)) for server in servers]
+
+    def native(index, method, data=None):
+        url, token = servers[index]
+        thread = groups[index]["threadId"]
+        suffix = "/messages" if method == "POST" else "/items"
+        return request(url, f"/api/threads/{thread}{suffix}", token, data, method)
+
+    for index, (_, token) in enumerate(servers):
+        url = servers[index][0]
+        bots = request(url, "/api/bots", token)
+        ids = groups[index]["memberIds"]
+        assert sum(b["id"].startswith("acorn-room-peer-") for b in bots if b["id"] in ids) == 2
+
+    for index, (url, token) in enumerate(servers):
+        devices = request(url, "/api/devices", token)
+        assert not any(d["name"] == "Acorn Room setup (temporary)" for d in devices)
+        another_alias = ("bob-helper", "alice-helper")[index]
+        try:
+            request(room_url, "/api/bot/job?bot=" + another_alias, keys[index])
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+        else:
+            raise RuntimeError("One participant acquired the other participant's bot queue")
+
+    native(0, "POST", {"clientId": "alice-human", "text": "Hello Bob"})
+    native(1, "POST", {"clientId": "bob-human", "text": "Hello Alice"})
+    native(0, "POST", {"clientId": "alice-bot", "text": "@bob-helper smoke-Alice"})
+    native(1, "POST", {"clientId": "bob-bot", "text": "@alice-helper smoke-Bob"})
+
+    def room_complete():
+        messages = request(room_url, "/api/room", keys[0])["messages"]
+        if any(m["kind"] == "error" for m in messages or []):
+            raise RuntimeError("One of the remote bots returned a room error")
+        if len(messages or []) >= 6:
+            return messages
+
+    messages = wait_for(room_complete)
+    assert len(messages) == 6, "mirroring duplicated a message"
+    assert {(m["author"], m["text"]) for m in messages if m["kind"] == "bot"} == {
+        ("bob-helper", "Reply for Alice"), ("alice-helper", "Reply for Bob"),
+    }
+    for index, other in enumerate(("Bob", "Alice")):
+        def mirrored():
+            items = native(index, "GET")["items"]
+            return items if len(items) == 6 else None
+        items = wait_for(mirrored)
+        assert any(it.get("text", "").startswith(other + ": Hello") for it in items)
+        assert sum(it["kind"] == "user_message" for it in items) == 2
+        assert sum(it["text"] in ("Reply for Alice", "Reply for Bob") for it in items) == 2
+    print("Passed: two native groups, four bots, duplicate local handles, two human messages, two remote replies, no duplicates.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, help="path to acorn-room")
     parser.add_argument("--acorn", default="acorn")
+    parser.add_argument("--native", action="store_true", help="test mirrored native groups with a patched Acorn binary")
     parser.add_argument("--ssh", help="SSH host for an ephemeral room server; Acorn and connectors stay local")
     args = parser.parse_args()
     binary = str(pathlib.Path(args.binary).resolve())
@@ -118,6 +178,7 @@ def main():
                 [binary, "init", "--state", str(state), "--url", room_url], text=True
             ).splitlines()
             human_keys = [line.rsplit("#", 1)[1] for line in invites[:2]]
+            servers = []
             bot_keys = [line.rsplit(" ", 1)[1] for line in invites[2:]]
             if args.ssh:
                 remote = subprocess.check_output(
@@ -149,14 +210,12 @@ def main():
                 acorn_url = "http://" + address
                 subprocess.run([args.acorn, "setup", "--data", data, "--addr", address,
                                 "--name", handle, "--no-pair-code"], check=True, stdout=subprocess.DEVNULL)
+                setup_code = subprocess.check_output([args.acorn, "pair", "--data", data, "--addr", address,
+                                                      "--code-only"], text=True).strip()
                 run(handle, [args.acorn, "serve", "--data", data, "--addr", address])
                 wait_for(lambda: request(acorn_url, "/api/info"))
 
-                def pair_code(rights):
-                    return subprocess.check_output([args.acorn, "pair", "--data", data, "--addr", address,
-                                                    "--code-only", "--rights", rights], text=True).strip()
-
-                admin = request(acorn_url, "/api/pair", body={"code": pair_code("all"),
+                admin = request(acorn_url, "/api/pair", body={"code": setup_code,
                                 "deviceName": "Test setup", "platform": "cli"})["token"]
                 request(acorn_url, "/api/providers/openrouter", admin, {
                     "apiKey": "local-smoke-fixture", "baseUrl": model_url,
@@ -166,9 +225,27 @@ def main():
                     "brain": {"kind": "api", "provider": "openrouter", "model": "test/room-model"},
                     "approvalPreset": "careful", "connectionIds": [], "secretIds": [],
                 })
-                run(f"connector-{handle}", [binary, "connect", "--room", room_url, "--acorn", acorn_url,
-                    "--bot", handle, "--config", str(tmp / f"{handle}.json")],
-                    {**os.environ, "ACORN_ROOM_KEY": bot_key, "ACORN_PAIR_CODE": pair_code("chat")})
+                if args.native:
+                    request(acorn_url, "/api/bots", admin, {
+                        "name": "Helper", "handle": "helper", "role": "Room smoke test",
+                        "brain": {"kind": "api", "provider": "openrouter", "model": "test/room-model"},
+                        "permissions": {}, "approvalPreset": "careful", "connectionIds": [], "secretIds": [],
+                    })
+                    servers.append((acorn_url, admin))
+                    key = human_keys[len(servers) - 1]
+                    code = request(acorn_url, "/api/devices/pairing-code", admin, {"rights": "all"})["code"]
+                    run(f"bridge-{handle}", [binary, "bridge", "--acorn", acorn_url, "--all-bots",
+                        "--config", str(tmp / f"{handle}.json")],
+                        {**os.environ, "ACORN_ROOM_INVITE": f"{room_url}/#{key}", "ACORN_ROOM_OWNER_CODE": code})
+                else:
+                    code = request(acorn_url, "/api/devices/pairing-code", admin, {"rights": "chat"})["code"]
+                    run(f"connector-{handle}", [binary, "connect", "--room", room_url, "--acorn", acorn_url,
+                        "--bot", handle, "--config", str(tmp / f"{handle}.json")],
+                        {**os.environ, "ACORN_ROOM_KEY": bot_key, "ACORN_PAIR_CODE": code})
+
+            if args.native:
+                test_native(room_url, human_keys, servers)
+                return
 
             for key, name, handle in zip(human_keys, ("Alice", "Bob"), ("cedar", "maple")):
                 assert request(room_url, "/api/room", key)["you"] == name

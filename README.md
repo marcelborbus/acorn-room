@@ -4,6 +4,30 @@ A small browser room where two or more people can talk to bots on their own Acor
 
 Both people can keep using their Acorn apps. Open the shared room in a browser. An invited bot's text replies appear there under its room handle. Use the bot's dedicated thread in Acorn for tool approvals and troubleshooting.
 
+## Native Acorn groups
+
+Use the [Acorn Room setup skill](skills/acorn-room-setup/SKILL.md) with this source package to set up a shared group on both Acorn servers. The native bridge requires the included server extension on **both** servers. Existing Acorn clients use their normal group interface.
+
+The [server patch](native/acorn-0.4.4-room.patch) modifies Acorn 0.4.4 at upstream revision `5c8bc70d64dcbb8f9da17d7c35a1b0f24a3dbcaa` and is distributed under the [upstream AGPL-3.0 license](native/LICENSE). The Acorn Room changes to that server are dated 2026-12-30.
+
+Run `./native/setup.sh` **on the host that runs Acorn**. It builds the Acorn 0.4.4 server extension, saves the previous executable, updates the server's executable, restarts its existing launcher, and verifies its health. It restores the previous executable if the update fails to start. Existing service settings, the data directory, and device pairings are reused.
+
+The installer supports the standard macOS LaunchAgent and Linux systemd user unit. Pass `--system` for a Linux system unit, `--unit NAME.service` for a custom unit, `--launch-agent /path/to/file.plist` for a custom Mac launcher, or `--acorn ADDRESS` for a non-default server address. The installer prints the path to the Acorn Room tool it built. Run `./native/setup.sh status` or `./native/setup.sh undo` from the package, or use the printed executable with `native status` or `native undo`. If you used a non-default connector file, add `--bridge-config /path/to/connector.json` to the undo command for each group on that server. Undo archives the local room groups and mirror bots, then restores the saved server executable. The shared transcript stays on the hub.
+
+For a staged install, `./native/build.sh /path/to/empty-build-directory` builds both executables without changing a service. Then run its `acorn-room native apply --replacement /path/to/empty-build-directory/acorn`. The update record is local to the host. A copy installed by another updater is detected and preserved.
+
+On each side, run the connector against the local Acorn server, for example:
+
+```sh
+./acorn-room bridge --acorn http://127.0.0.1:7777 --bots researcher,developer
+```
+
+Use `--all-bots` to share all local bots. The combined roster can contain up to 10 bots. The connector prompts for your private browser invite and a one-time full-access pairing code from your local Acorn. It provisions the native group, mints its own Chat-only device, and revokes the temporary setup device. Later, run `./acorn-room bridge` again to reconnect. Use separate `--config` files for distinct rooms.
+
+In the native **Acorn Room** group, send a plain message to talk to the other person. Use the mention picker or start a message with `@handle` to ask a single bot. If both owners share a bot with the same local handle, use its participant-prefixed room alias. Each bot executes on its original server. Acorn Room exchanges handles, display names, and shared text.
+
+For a new native-only room, run `acorn-room init --bots ''` alongside the usual `--url` and `--people` flags. An existing room can keep its state and invites. Run an updated hub binary to accept native bridges. The browser remains available alongside the native clients.
+
 ## Download
 
 Get the archive for your platform from [Releases](https://github.com/marcelborbus/acorn-room/releases). Choose `darwin-arm64` for Apple Silicon, `darwin-amd64` for an Intel Mac, or the corresponding Linux archive. Extract the archive and run the `acorn-room` binary from that directory. The release includes a SHA-256 checksum file.

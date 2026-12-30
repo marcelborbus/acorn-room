@@ -91,7 +91,7 @@ func secret(variable, prompt string) (string, error) {
 }
 
 type acornBot struct {
-	ID, Handle, ThreadID string
+	ID, Handle, Name, ThreadID string
 }
 
 type acornItem struct {
@@ -187,7 +187,7 @@ func connect(ctx context.Context, args []string) error {
 		}
 	}
 	log.Printf("Connected @%s to the room", config.Bot)
-	return runConnector(ctx, hub, acorn, thread)
+	return runConnector(ctx, hub, acorn, thread, "")
 }
 
 func tick(ctx context.Context, delay time.Duration) bool {
@@ -201,12 +201,16 @@ func tick(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func runConnector(ctx context.Context, hub, acorn service, thread string) error {
+func runConnector(ctx context.Context, hub, acorn service, thread, alias string) error {
+	query := ""
+	if alias != "" {
+		query = "?bot=" + url.QueryEscape(alias)
+	}
 	for ctx.Err() == nil {
 		var entry *job
-		err := hub.call(ctx, "GET", "/api/bot/job", nil, &entry)
+		err := hub.call(ctx, "GET", "/api/bot/job"+query, nil, &entry)
 		if err == nil && entry != nil {
-			err = handleJob(ctx, hub, acorn, thread, *entry)
+			err = handleJob(ctx, hub, acorn, thread, *entry, query)
 		}
 		if err != nil && ctx.Err() == nil {
 			var status statusError
@@ -220,7 +224,7 @@ func runConnector(ctx context.Context, hub, acorn service, thread string) error 
 	return nil
 }
 
-func handleJob(ctx context.Context, hub, acorn service, thread string, entry job) error {
+func handleJob(ctx context.Context, hub, acorn service, thread string, entry job, query string) error {
 	jobCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
 	text, failed, err := acorn.answer(jobCtx, thread, entry)
@@ -233,7 +237,7 @@ func handleJob(ctx context.Context, hub, acorn service, thread string, entry job
 	if err != nil {
 		return err
 	}
-	return hub.call(ctx, "POST", "/api/bot/job/"+url.PathEscape(entry.ID), struct {
+	return hub.call(ctx, "POST", "/api/bot/job/"+url.PathEscape(entry.ID)+query, struct {
 		Text   string
 		Failed bool
 	}{bounded(text), failed}, nil)

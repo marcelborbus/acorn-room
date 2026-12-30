@@ -29,6 +29,7 @@ type message struct {
 	Text   string    `json:"text"`
 	Bot    string    `json:"bot,omitempty"`
 	At     time.Time `json:"at"`
+	Origin string    `json:"origin,omitempty"`
 }
 
 type job struct {
@@ -40,10 +41,11 @@ type job struct {
 }
 
 type roomState struct {
-	People   map[string]string `json:"people"`
-	Bots     map[string]string `json:"bots"`
-	Messages []message         `json:"messages"`
-	Jobs     []job             `json:"jobs"`
+	People   map[string]string    `json:"people"`
+	Bots     map[string]string    `json:"bots"`
+	Messages []message            `json:"messages"`
+	Jobs     []job                `json:"jobs"`
+	Roster   map[string][]roomBot `json:"roster,omitempty"`
 }
 
 type room struct {
@@ -122,6 +124,9 @@ func (r *room) handler() http.Handler {
 	mux.HandleFunc("GET /api/room", r.snapshot)
 	mux.HandleFunc("POST /api/messages", r.send)
 	mux.HandleFunc("GET /api/bot/job", r.nextJob)
+	mux.HandleFunc("GET /api/bridge", r.bridgeSnapshot)
+	mux.HandleFunc("PUT /api/bridge/roster", r.registerRoster)
+	mux.HandleFunc("POST /api/bridge/messages", r.sendBridge)
 	mux.HandleFunc("POST /api/bot/job/{id}", r.finish)
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -176,6 +181,11 @@ func (r *room) snapshot(w http.ResponseWriter, req *http.Request) {
 	for _, handle := range r.data.Bots {
 		bots = append(bots, handle)
 	}
+	for _, list := range r.data.Roster {
+		for _, bot := range list {
+			bots = append(bots, bot.Alias)
+		}
+	}
 	slices.Sort(bots)
 	waiting := map[string]int{}
 	for _, entry := range r.data.Jobs {
@@ -206,23 +216,27 @@ func (r *room) send(w http.ResponseWriter, req *http.Request) {
 	if author == "" {
 		return
 	}
-	if input.ID == "" || len(input.ID) > 80 || strings.TrimSpace(input.Text) == "" || len(input.Text) > maxText {
+	r.addMessage(w, author, input.ID, input.Text, input.Bot, "")
+}
+
+func (r *room) addMessage(w http.ResponseWriter, author, clientID, body, bot, origin string) {
+	if clientID == "" || len(clientID) > 80 || strings.TrimSpace(body) == "" || len(body) > maxText {
 		http.Error(w, "Message must be 1–6000 bytes", http.StatusBadRequest)
 		return
 	}
-	id := digest(author + "\x00" + input.ID)
+	id := digest(author + "\x00" + clientID)
 	if idx := slices.IndexFunc(r.data.Messages, func(m message) bool { return m.ID == id }); idx >= 0 {
 		reply(w, r.data.Messages[idx])
 		return
 	}
-	if input.Bot != "" {
-		if !slices.Contains(mapValues(r.data.Bots), input.Bot) {
+	if bot != "" {
+		if !r.data.hasBot(bot) {
 			http.Error(w, "Unknown bot", http.StatusBadRequest)
 			return
 		}
 		pending := 0
 		for _, j := range r.data.Jobs {
-			if j.Bot == input.Bot && !j.Done {
+			if j.Bot == bot && !j.Done {
 				pending++
 			}
 		}
@@ -235,7 +249,7 @@ func (r *room) send(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "Room has reached its message limit", http.StatusConflict)
 		return
 	}
-	msg := message{id, author, "human", input.Text, input.Bot, time.Now().UTC()}
+	msg := message{ID: id, Author: author, Kind: "human", Text: body, Bot: bot, At: time.Now().UTC(), Origin: origin}
 	next := r.data
 	next.Messages = append(slices.Clone(next.Messages), msg)
 	if msg.Bot != "" {
@@ -261,7 +275,7 @@ func mapValues(values map[string]string) []string {
 func (r *room) nextJob(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	bot := authorize(w, req, r.data.Bots)
+	bot := r.authorizeBot(w, req)
 	if bot == "" {
 		return
 	}
@@ -284,7 +298,7 @@ func (r *room) finish(w http.ResponseWriter, req *http.Request) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	bot := authorize(w, req, r.data.Bots)
+	bot := r.authorizeBot(w, req)
 	if bot == "" {
 		return
 	}
@@ -309,7 +323,7 @@ func (r *room) finish(w http.ResponseWriter, req *http.Request) {
 	next.Jobs = slices.Clone(next.Jobs)
 	next.Jobs[index].Done = true
 	next.Jobs[index].Context = nil
-	next.Messages = append(slices.Clone(next.Messages), message{token(), bot, kind, input.Text, "", time.Now().UTC()})
+	next.Messages = append(slices.Clone(next.Messages), message{ID: token(), Author: bot, Kind: kind, Text: input.Text, At: time.Now().UTC()})
 	if err := r.commit(next); err != nil {
 		http.Error(w, "Could not save reply", http.StatusInternalServerError)
 		return

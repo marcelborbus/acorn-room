@@ -37,8 +37,12 @@ async function request(path, options = {}) {
 function render(room) {
   const waiting = Object.entries(room.waiting).map(([name, count]) => `@${name}: ${count} waiting`);
   status.textContent = `Joined as ${room.you}${waiting.length ? " · " + waiting.join(", ") : ""}`;
-  if (bot.options.length === 1) {
+  const handles = Array.from(bot.options).slice(1).map((option) => option.value);
+  if (JSON.stringify(handles) !== JSON.stringify(room.bots)) {
+    const selected = bot.value;
+    bot.length = 1;
     for (const handle of room.bots) bot.add(new Option("@" + handle, handle));
+    bot.value = room.bots.includes(selected) ? selected : "";
   }
   chat.hidden = false;
   leave.hidden = false;
